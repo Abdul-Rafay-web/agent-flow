@@ -1,0 +1,1798 @@
+===============================================================================
+AGENTFLOW
+AN ORCHESTRATION ENGINE FOR AI AGENTS
+Build Dossier, full text version, v1.0
+Prepared for Rafay
+===============================================================================
+
+HOW TO READ THIS FILE
+
+This is the complete text of the AgentFlow Build Dossier PDF, expanded with
+extra plain language explanation. Nothing from the PDF has been left out. Where
+the PDF showed a picture, this file describes the picture in words so you lose
+nothing by reading the text version.
+
+Read Part 0 and chapters 1 to 3 once, start to finish, so you understand what
+you are building and why. Then keep chapters 5 and 6 open while you build,
+because those two are the working plan.
+
+Two habits run through the whole document:
+
+  * Every algorithm you use gets an ALGORITHM CARD in your repository. The
+    format is in chapter 3.
+  * Every real decision gets an ADR, which stands for Architecture Decision
+    Record. It is a half page note saying what you chose, what you rejected,
+    and why.
+
+Those two habits are what turn a project into proof that you can design
+systems. That is the thing recruiters and interviewers are actually screening
+for. Code alone does not show it. Written reasoning does.
+
+CONTENTS
+
+  Part 0   What AgentFlow is, in plain words
+  01       The Project
+  02       Architecture
+  03       The Algorithms
+  04       Industry Grade Engineering
+  05       What You Need to Learn
+  06       Build Phases and Sequence
+  07       Proof
+  08       Glossary
+  09       Colophon, the type and colour used in the PDF
+
+
+===============================================================================
+PART 0. WHAT AGENTFLOW IS, IN PLAIN WORDS
+===============================================================================
+
+0.1 THE ONE SENTENCE VERSION
+
+AgentFlow is a backend system that takes a goal written in normal English,
+asks an AI model to break that goal into a list of smaller tasks, and then
+runs those tasks reliably, in the right order, as many at a time as it safely
+can, retrying what fails and pausing for a human when a step is risky.
+
+0.2 THE PROBLEM IT SOLVES
+
+Most AI agent demos you see online are a single prompt running in a loop. The
+model thinks, calls a tool, thinks again, calls another tool, and so on, one
+step at a time, in one process, with nothing written down. That is fine for a
+demo. It falls apart the moment you want real work done, because:
+
+  * It is slow. Five independent research tasks run one after another even
+    though nothing stops them running together.
+  * It is fragile. If the process dies halfway, the work is simply gone.
+  * It is unsafe. The model can decide to send an email or delete a record and
+    nobody gets asked first.
+  * It is expensive and unpredictable. Nothing stops it calling the same
+    expensive model twenty times with the same input, or blowing past the rate
+    limit of the API and getting your key throttled.
+  * It is unexplainable. When it produces a bad result you cannot answer the
+    question "what exactly did it do, in what order, and how much did that
+    cost".
+
+AgentFlow is the layer that fixes all of that. The AI decides WHAT needs doing.
+AgentFlow decides WHEN each piece runs, WHERE it runs, what happens when it
+fails, and keeps a permanent record of all of it.
+
+0.3 THE CENTRAL IDEA: A PLAN IS A GRAPH
+
+When the planner model breaks a goal into tasks, some tasks depend on others.
+"Write the report" cannot start until "research all five competitors" is done.
+"Research competitor A" does not depend on anything, so it can start right now.
+
+If you draw the tasks as boxes and draw an arrow from a task to the task that
+needs it, you get a picture called a DIRECTED ACYCLIC GRAPH, usually shortened
+to DAG.
+
+  * Directed, because the arrows point one way. A happens before B.
+  * Acyclic, because no path of arrows may loop back to where it started. If
+    task A waits for B, and B waits for C, and C waits for A, then none of them
+    can ever start. That is a deadlock, and AgentFlow refuses such a plan
+    before running a single task.
+  * Graph, because it is just nodes and edges.
+
+Once you accept that a plan is a DAG, a whole shelf of classical computer
+science becomes directly useful. That is the reason this project is such a
+strong portfolio piece for you. The algorithms are not decoration bolted onto a
+CRUD app. Remove any one of them and the system genuinely breaks or becomes
+slow. That is the test used throughout this document.
+
+0.4 WHO ELSE BUILDS THIS KIND OF THING
+
+The same category of product exists in industry:
+
+  * LangGraph orchestrates agent graphs.
+  * Temporal provides durable execution for long running workflows.
+  * Airflow and Prefect schedule data pipelines as DAGs.
+  * Celery and BullMQ are job queues that these systems sit on top of.
+
+You are not trying to beat any of them. You are building a smaller, honest
+version so that you understand, and can explain in an interview, every
+mechanism those tools hide behind one function call. An engineer who has built
+a tiny scheduler understands a big one. An engineer who has only imported one
+does not.
+
+0.5 WHY THIS PROJECT SUITS YOU SPECIFICALLY
+
+  * It is a Node.js backend, which is what your Software Construction course is
+    teaching, so coursework and portfolio work feed each other.
+  * It is full of graph algorithms, dynamic programming, heaps and complexity
+    analysis, which is exactly your Design and Analysis of Algorithms syllabus.
+    Every algorithm card you write is also exam revision.
+  * It is agentic AI, which is where the hiring demand is.
+  * The scheduler is operating system CPU scheduling in a new costume, and the
+    worker pool is the same idea as the thread pool you already built in
+    NexusChat. That gives you one coherent story that links three courses and
+    two projects.
+
+0.6 WHAT A USER ACTUALLY SEES
+
+A user, or another program, sends a goal to the API. They immediately get back
+a run id. They open the dashboard and watch a live graph: boxes turning from
+grey to yellow to green as tasks finish, one box going red and then recovering
+after a retry, one box glowing because it needs their approval. They click
+approve. The final task runs. They get the report, plus a complete record of
+what happened, how long each step took, and what it cost in tokens.
+
+That is the product. Everything in the rest of this document is how to build it
+properly.
+
+
+===============================================================================
+CHAPTER 01. THE PROJECT
+===============================================================================
+
+1.1 OPENING STATEMENT
+
+Most agent demos are a single prompt in a loop. AgentFlow is the layer
+underneath: the part that decides what runs, in what order, how many at once,
+and what happens when something breaks.
+
+A user gives AgentFlow a goal in plain language, for example "research five
+competitors and write me a report". An LLM planner turns that goal into a list
+of tasks, each with a tool to call and a list of tasks it depends on. That list
+is a directed acyclic graph. AgentFlow then validates the graph, works out the
+fastest safe execution order, runs independent tasks in parallel on a pool of
+workers, respects the rate limits of every API it touches, retries what fails,
+pauses for a human when a step is risky, and streams all of it live to a
+dashboard.
+
+1.2 ONE RUN, END TO END
+
+Here is the example goal traced all the way through the system. The time
+numbers are estimates the planner attaches to each task. In the real system
+they come from the historical median duration of each tool, which you have
+because you store every attempt.
+
+THE SHAPE OF THE EXAMPLE PLAN (this is figure 1.1 in the PDF, described in
+words):
+
+  Five independent research tasks sit on the left, with no arrows coming into
+  them, which means all five could start immediately:
+
+      Research A   40 seconds
+      Research B   55 seconds
+      Research C   35 seconds
+      Research D   70 seconds    <-- the slowest one
+      Research E   45 seconds
+
+  All five point to a single chain on the right, where each task waits for the
+  one before it:
+
+      Compare and tabulate   30 seconds
+          then Draft report   60 seconds
+          then Critique and fix (the reflection step)   20 seconds
+          then Approve (a human gate, takes no compute time)
+          then Email the report   5 seconds
+
+  The chain through Research D is drawn in gold in the PDF because it is the
+  critical path, meaning the longest chain of dependent work in the whole plan.
+
+THE EIGHT STAGES OF THE RUN:
+
+  01. PLAN.
+      The planner LLM returns JSON: nine tasks plus one approval gate. Each
+      task carries an id, a tool name, an input object, a dependsOn list, and a
+      risk level.
+
+  02. VALIDATE.
+      First Zod checks the shape of the JSON, meaning the fields exist and have
+      the right types. Then the graph checks run: every dependency points to a
+      task that really exists, every tool named is a tool you actually have,
+      and the graph contains no cycle. If validation fails, the exact error, for
+      example the cycle "b then c then d then back to b", goes back to the LLM
+      for one repair attempt.
+
+  03. ANALYSE.
+      Topological sort produces a legal order. The critical path pass finds the
+      185 second chain and gives every task a SLACK value, which is how long
+      that task could be delayed without delaying the whole run.
+
+  04. SCHEDULE.
+      The five research tasks have no dependencies, so all five become ready at
+      once. The scheduler dispatches them by priority, lowest slack first, so
+      Research D goes first because it is on the critical path. It only
+      dispatches as long as worker slots and API rate limit tokens are
+      available.
+
+  05. EXECUTE.
+      Workers call the search tool and the LLM. A repeated identical LLM call is
+      served from the LRU cache instead of being paid for twice. Research B hits
+      a 429 rate limit error, waits with exponential backoff, and succeeds on
+      attempt two.
+
+  06. REFLECT.
+      After the draft, a reflection task asks a second LLM call to critique the
+      report against the original goal and fix the gaps. This is a normal node
+      in the graph. There is no magic in it. It is just another task whose tool
+      happens to be "ask the model to check the previous output".
+
+  07. GATE.
+      Sending email has risk level "external", so the run parks at the approval
+      gate. Importantly, no worker is blocked while it waits. The task sits in
+      the database in state AWAITING_APPROVAL and the worker goes off to do
+      other work. You approve in the dashboard, or through MCP, and the final
+      task runs.
+
+  08. RECORD.
+      Every state change was written to Postgres as an event. The run can be
+      replayed, audited, and costed down to tokens per task.
+
+1.3 THE KEY IDEA IN THE EXAMPLE
+
+Add up all the task durations and you get 360 seconds. That is the TOTAL WORK.
+If you ran everything one after another that is how long it would take.
+
+Now look at the longest chain of tasks that must happen in sequence:
+70 plus 30 plus 60 plus 20 plus 5 equals 185 seconds. That is the CRITICAL PATH,
+also called the SPAN.
+
+Even with a thousand workers, the run can never finish faster than 185 seconds,
+because those five tasks genuinely have to wait for each other.
+
+So the best possible speedup is 360 divided by 185, which is about 1.95 times.
+
+This ratio is called WORK OVER SPAN, and it is how you will measure whether your
+scheduler is doing a good job. Real measured runtime should get close to the
+span. If it is far above the span, your scheduler is leaving parallelism on the
+table and you have something to fix and then to write about.
+
+1.4 WHAT "INDUSTRY GRADE" MEANS FOR THIS PROJECT
+
+Industry grade does not mean huge. A huge unfinished system impresses nobody. It
+means the system behaves correctly when things go wrong, and that you can prove
+it. For AgentFlow that is six concrete properties.
+
+  PROPERTY: CORRECT
+  What it means here: tasks never run before their dependencies, and bad plans
+  are rejected rather than executed.
+  How you prove it: property based tests over thousands of randomly generated
+  DAGs.
+
+  PROPERTY: DURABLE
+  What it means here: kill any process in the middle of a run and the run
+  resumes from Postgres without losing work and without doing work twice.
+  How you prove it: a chaos test that kills a worker and then asserts the final
+  state of every task.
+
+  PROPERTY: BOUNDED
+  What it means here: the system never exceeds API rate limits, never exceeds
+  its concurrency limits, and never exceeds a token budget set per run.
+  How you prove it: a load test at ten times normal traffic with zero 429 error
+  storms.
+
+  PROPERTY: SAFE
+  What it means here: risky tools require approval, output coming back from a
+  tool cannot hijack the agent, and secrets never enter prompts.
+  How you prove it: prompt injection test cases living in your eval set.
+
+  PROPERTY: OBSERVABLE
+  What it means here: any run can be explained afterwards. Which task, which
+  attempt, how long it took, how many tokens it used, what it cost.
+  How you prove it: a trace view for a single run, plus a dashboard showing p95
+  latency.
+
+  PROPERTY: SHIPPABLE
+  What it means here: one command runs it locally, CI runs on every push, and it
+  is deployed at a public URL.
+  How you prove it: a green CI badge and a live link at the top of the README.
+
+1.5 THINGS YOU ARE DELIBERATELY NOT BUILDING
+
+Say these out loud in interviews. Naming what you deliberately left out shows
+judgement, and it keeps the project finishable alongside your coursework.
+
+  * Multi region deployment.
+  * Kubernetes.
+  * A plugin marketplace.
+  * Beating LangGraph on feature count.
+
+1.6 TERMS YOU WILL SEE ON EVERY PAGE
+
+  DAG
+  Directed acyclic graph. Tasks are nodes, "must happen before" is an arrow,
+  and no path of arrows loops back on itself.
+
+  IN DEGREE
+  How many arrows point into a node. In practice it means how many tasks this
+  task is still waiting on.
+
+  TOPOLOGICAL ORDER
+  Any ordering of the tasks where every task comes after all the tasks it
+  depends on. There is usually more than one valid order.
+
+  CRITICAL PATH, also called SPAN
+  The longest chain of dependent work. No amount of parallelism can finish the
+  run faster than this.
+
+  SLACK
+  How long a task can be delayed without delaying the whole run. Zero slack
+  means the task is on the critical path.
+
+  IDEMPOTENT
+  Safe to run twice. The second run changes nothing. This is essential when
+  jobs can be delivered more than once, which they can.
+
+  BACKPRESSURE
+  Refusing to take on more work than you can process right now, instead of
+  letting queues grow without limit until memory runs out.
+
+  TOOL
+  Any function an agent can call. Web search, an HTTP request, an LLM call, a
+  database query, a RouteWise route optimisation.
+
+  RUN
+  One goal being executed: its plan, its tasks, their attempts, and every event
+  along the way.
+
+
+===============================================================================
+CHAPTER 02. ARCHITECTURE
+===============================================================================
+
+2.1 THE GUIDING SPLIT
+
+The design splits into a CONTROL PLANE that decides and a DATA PLANE that does.
+Postgres holds the truth. Redis only moves things around and caches them, so
+losing Redis never loses a run. That single rule removes a whole category of
+bugs, because you always know which store to trust when two disagree.
+
+2.2 THE ARCHITECTURE DIAGRAM IN WORDS (figure 2.1 in the PDF)
+
+Reading from top to bottom:
+
+  TOP ROW, THE CLIENTS, three boxes side by side:
+      Dashboard        React, shows the live DAG view
+      CLI and SDK      a TypeScript client
+      MCP Client       Claude, IDEs, and other agents
+
+  All three point down into:
+
+  THE API GATEWAY, one wide box running Fastify:
+      REST under /v1, WebSocket, authentication, per tenant rate limiting,
+      and an OpenAPI document.
+
+  Below that, labelled CONTROL PLANE, three boxes in a row, each feeding the
+  next:
+      Planner      turns a goal into plan JSON using an LLM
+      Validator    Zod, DFS cycle detection, Kahn topological sort, CPM
+      Scheduler    online Kahn, the ready heap, the token bucket
+
+  Those point down into the state layer, two boxes side by side:
+      Redis        BullMQ queues, L2 cache, pub/sub, rate limit buckets
+      PostgreSQL   runs, tasks, events, outbox. THE SOURCE OF TRUTH.
+
+  Below that, labelled DATA PLANE:
+      Worker Pool  tool executor, L1 LRU cache, retries, circuit breaker
+
+  And to the right of the worker pool, inside a dashed box marked EXTERNAL and
+  UNTRUSTED:
+      LLM Providers   Claude, Groq, with fallback
+      Tools           HTTP, search, RouteWise
+
+  Across the very bottom, a dark strip labelled OBSERVABILITY:
+      pino logs, OpenTelemetry traces, Prometheus metrics, cost per run.
+
+Each box in that picture becomes one app or one package in your monorepo, which
+is why the diagram is worth drawing before you write code.
+
+2.3 COMPONENTS AND THEIR SINGLE RESPONSIBILITY
+
+Each component does one job. If you cannot describe a component in one sentence,
+it is doing too much.
+
+  API GATEWAY
+  Responsibility: authentication by API key, input validation, per tenant rate
+  limits, the REST and WebSocket endpoints, and the OpenAPI docs.
+  Built with: Fastify, @fastify/swagger, Zod.
+
+  PLANNER
+  Responsibility: turns a goal into plan JSON using structured output, and runs
+  the validate and repair loop.
+  Built with: LLM SDKs sitting behind one provider interface of your own.
+
+  VALIDATOR
+  Responsibility: pure functions only. Schema check, reference check, cycle
+  detection, topological order, critical path. No input and no output to the
+  outside world.
+  Built with: packages/core, with no I/O at all, which is what makes it so easy
+  to test.
+
+  SCHEDULER
+  Responsibility: keeps the ready heap, decrements dependency counts when tasks
+  complete, and dispatches work under backpressure.
+  Built with: a Node process, plus Redis Lua scripts for the rate limit buckets.
+
+  QUEUE
+  Responsibility: transport to the workers, job locks, recovery of stalled jobs,
+  and one queue per tool so each tool gets its own concurrency limit.
+  Built with: BullMQ on Redis.
+
+  WORKER POOL
+  Responsibility: executes tools and LLM calls with timeouts, retries, circuit
+  breakers and the L1 cache.
+  Built with: BullMQ workers and AbortController.
+
+  EVENT STORE
+  Responsibility: an append only log of every state change, plus the outbox
+  table for reliable publishing.
+  Built with: PostgreSQL.
+
+  REALTIME
+  Responsibility: fans events out to dashboards over WebSocket using Redis
+  pub/sub.
+  Built with: @fastify/websocket.
+
+  MCP SERVER
+  Responsibility: exposes AgentFlow as tools that other agents can call, such as
+  create run, get status, approve task.
+  Built with: the MCP TypeScript SDK.
+
+2.4 THE TASK STATE MACHINE
+
+Every task is always in exactly one state, and only the drawn transitions are
+legal. You enforce this twice: once in code with a TypeScript discriminated
+union, so the compiler rejects an illegal transition, and once in the database
+with a guarded update, so two workers can never both mark the same task as done.
+
+THE STATE DIAGRAM IN WORDS (figure 2.2 in the PDF):
+
+  The happy path runs left to right:
+
+      PENDING  ->  READY  ->  QUEUED  ->  RUNNING  ->  SUCCEEDED
+
+      PENDING to READY happens when the number of unfinished dependencies
+      reaches zero.
+      QUEUED to RUNNING happens when a worker picks the job up and takes its
+      lock.
+      RUNNING to SUCCEEDED happens when the output passes validation.
+
+  Above the main line, the approval branch:
+
+      READY  ->  AWAITING_APPROVAL      when the tool risk is write or external
+      AWAITING_APPROVAL  ->  QUEUED     when a human approves
+      AWAITING_APPROVAL  ->  SKIPPED    when a human rejects
+
+  Below the main line, the failure branch:
+
+      RUNNING  ->  RETRY_WAIT  ->  QUEUED
+      This loop runs while the attempt count is below the maximum, waiting with
+      exponential backoff plus jitter between attempts.
+
+      RUNNING  ->  FAILED, and the job goes to the dead letter queue.
+      When that happens, every descendant of the failed task is marked SKIPPED,
+      found using a breadth first search over the outgoing edges.
+
+  Finally, any non terminal state can also move to CANCELLED when a user cancels
+  the run.
+
+THE GUARDED UPDATE THAT MAKES THIS SAFE:
+
+```sql
+-- a transition only succeeds if the task is still in the state we expect
+UPDATE tasks
+   SET status = 'SUCCEEDED', output = $3, version = version + 1
+ WHERE id = $1 AND status = 'RUNNING' AND version = $2;
+-- 0 rows updated  =>  someone else already moved it: do nothing
+```
+
+Read that carefully, because it is the heart of correctness under concurrency.
+You do not ask "is this task running" and then separately write "mark it
+succeeded". You do both in one statement. If another worker got there first, the
+WHERE clause matches nothing, zero rows change, and your code quietly does
+nothing instead of corrupting the run. This pattern is called optimistic
+concurrency control.
+
+2.5 DATA MODEL
+
+  TABLE: runs
+  Key columns: id, tenant_id, goal, status, priority, token_budget, cost_usd,
+  version.
+  Why it exists: one row per goal submitted.
+
+  TABLE: tasks
+  Key columns: id, run_id, tool, input jsonb, status, attempts, est_ms,
+  slack_ms, output jsonb, version.
+  Why it exists: these are the nodes of the DAG.
+
+  TABLE: task_edges
+  Key columns: run_id, from_task, to_task, with the primary key on the pair.
+  Why it exists: these are the edges. Adjacency lists are rebuilt from here when
+  the scheduler starts.
+
+  TABLE: task_attempts
+  Key columns: task_id, attempt, started_at, ended_at, outcome, tokens_in,
+  tokens_out.
+  Why it exists: retries, latency history, and cost. This table is also where
+  your duration estimates come from.
+
+  TABLE: events
+  Key columns: id bigserial, run_id, type, payload jsonb, created_at.
+  Why it exists: append only history, used for replay and audit.
+
+  TABLE: outbox
+  Key columns: id, topic, payload, published_at.
+  Why it exists: guarantees events are published after the transaction commits.
+
+  TABLE: approvals
+  Key columns: task_id, status, decided_by, reason, decided_at.
+  Why it exists: records human in the loop decisions.
+
+  TABLE: tools
+  Key columns: name, version, input_schema jsonb, risk, timeout_ms,
+  max_concurrency.
+  Why it exists: the registry the planner is allowed to choose from.
+
+  TABLE: api_keys
+  Key columns: id, tenant_id, key_hash, rate_limit.
+  Why it exists: keys are stored hashed and shown to the user once only.
+
+INDEXES THAT MATTER:
+
+  * tasks(run_id, status) for the scheduler, which constantly asks "which tasks
+    in this run are READY".
+  * events(run_id, id) for replay in order.
+  * A partial index on outbox(published_at) WHERE published_at IS NULL, so the
+    relay process scans only unpublished rows rather than the whole table.
+
+2.6 API SURFACE, VERSION 1
+
+  POST /v1/runs
+  Create a run from a goal, or from a ready made plan. Accepts an
+  Idempotency-Key header so that a retried request never creates two runs.
+
+  GET /v1/runs/:id
+  Run status, progress, critical path, tokens and cost so far.
+
+  GET /v1/runs/:id/tasks
+  All tasks with their state and attempts, using cursor pagination.
+
+  GET /v1/runs/:id/events
+  Event history. The WebSocket endpoint streams the same events live.
+
+  POST /v1/runs/:id/cancel
+  Cancel the run. Queued tasks are removed from the queue, running tasks receive
+  an abort signal.
+
+  POST /v1/approvals/:taskId
+  Approve or reject a gated task, with a reason.
+
+  GET /v1/tools
+  The tool registry with its JSON schemas.
+
+Errors follow RFC 9457, also known as problem+json, so every failure has a type,
+a title, a status and a detail. It is a small thing that immediately reads as
+professional to anyone reviewing your API.
+
+
+===============================================================================
+CHAPTER 03. THE ALGORITHMS
+===============================================================================
+
+3.1 THE TEST
+
+For every algorithm below: delete it and something real breaks or slows down.
+That is the difference between this project and a to do app with Dijkstra bolted
+on the side.
+
+SUMMARY TABLE
+
+  ALGORITHM: DFS cycle detection
+  Lives in: Validator.  Time: O(V + E).
+  Without it: a cyclic plan deadlocks, with tasks waiting on each other forever.
+
+  ALGORITHM: Kahn topological sort
+  Lives in: Validator and Scheduler.  Time: O(V + E).
+  Without it: no legal order exists, so tasks run before their inputs exist.
+
+  ALGORITHM: Critical path, which is longest path on a DAG by dynamic
+  programming
+  Lives in: Validator.  Time: O(V + E).
+  Without it: no runtime estimate, no slack, and therefore no smart priority.
+
+  ALGORITHM: Binary heap priority queue
+  Lives in: Scheduler.  Time: O(log n) per push and pop.
+  Without it: plain first in first out order, so the critical chain starves
+  behind cheap tasks.
+
+  ALGORITHM: Token bucket
+  Lives in: Scheduler, implemented in Redis.  Time: O(1).
+  Without it: 429 errors and eventual bans from LLM providers under load.
+
+  ALGORITHM: Exponential backoff with jitter
+  Lives in: Workers.  Time: O(1) per retry.
+  Without it: retry storms, where all workers hammer a failing API in unison.
+
+  ALGORITHM: LRU cache
+  Lives in: Workers, as the L1 cache.  Time: O(1) get and put.
+  Without it: you pay repeatedly for identical LLM calls.
+
+  ALGORITHM: BFS reachability
+  Lives in: failure handling.  Time: O(V + E).
+  Without it: the descendants of a failed task hang in PENDING forever.
+
+3.2 ALGORITHM 1: CYCLE DETECTION WITH THREE COLOUR DFS
+
+THE IDEA IN PLAIN WORDS
+
+Each node is painted one of three colours as you walk the graph:
+
+  WHITE  means not visited yet.
+  GRAY   means currently on the path you are walking, so you entered it and
+         have not finished exploring it.
+  BLACK  means fully finished, you explored everything below it.
+
+You walk the graph depth first. If you ever follow an arrow and land on a GRAY
+node, you have found a BACK EDGE, which means you have walked in a circle. That
+circle is a cycle.
+
+Each node and each edge is touched once, so the cost is O(V + E).
+
+WHY NOT JUST USE KAHN
+
+Kahn topological sort can also detect a cycle, because if the output order is
+shorter than the number of nodes, a cycle must exist. But Kahn only tells you
+THAT a cycle exists. DFS tells you WHICH tasks form it. That exact list is what
+you send back to the LLM so it can repair its own plan, which is why DFS is the
+right choice here. Write this reasoning in the algorithm card.
+
+ONE IMPLEMENTATION DETAIL THAT MATTERS
+
+Write it iteratively, with your own explicit stack, rather than recursively. A
+deep plan from an LLM could otherwise overflow the JavaScript call stack and
+crash your validator. This code below is tested and working.
+
+```typescript
+type Color = 0 | 1 | 2; // white, gray (on stack), black (done)
+
+export function findCycle(adj: Map<string, string[]>): string[] | null {
+  const color = new Map<string, Color>();
+  const parent = new Map<string, string>();
+  for (const v of adj.keys()) color.set(v, 0);
+
+  for (const start of adj.keys()) {
+    if (color.get(start) !== 0) continue;
+    const stack: [string, number][] = [[start, 0]];   // iterative DFS
+    color.set(start, 1);
+    while (stack.length) {
+      const top = stack[stack.length - 1];
+      const [v, i] = top;
+      const next = adj.get(v)!;
+      if (i === next.length) { color.set(v, 2); stack.pop(); continue; }
+      top[1]++;
+      const w = next[i];
+      if (color.get(w) === 1) {                        // back edge => cycle
+        const cycle: string[] = [];
+        for (let x = v; x !== w; x = parent.get(x)!) cycle.push(x);
+        cycle.push(w);
+        return cycle.reverse();                        // w then ... then v
+      }
+      if (color.get(w) === 0) { parent.set(w, v); color.set(w, 1); stack.push([w, 0]); }
+    }
+  }
+  return null;
+}
+```
+
+READING THAT CODE LINE BY LINE
+
+  * `color` holds the paint state of every node, `parent` remembers how you
+    reached each node so you can reconstruct the cycle afterwards.
+  * The outer `for` loop starts a fresh walk from every unvisited node, because
+    a graph can be in several disconnected pieces.
+  * `stack` holds pairs: the node, and how many of its children you have already
+    looked at. That second number is what replaces the recursion.
+  * `if (i === next.length)` means you have looked at every child of this node,
+    so paint it black and pop it off.
+  * `top[1]++` advances the child counter before you look at the child, so you
+    never process the same child twice.
+  * `color.get(w) === 1` is the cycle test: the child is gray, so it is on the
+    path you are currently walking.
+  * The small loop with `parent` walks backwards from the current node until it
+    reaches the node you looped back to, collecting the cycle, then reverses it
+    so it reads in forward order.
+
+3.3 ALGORITHM 2: KAHN TOPOLOGICAL SORT, USED TWICE
+
+THE IDEA IN PLAIN WORDS
+
+Count each node's incoming edges, which is its in degree. Put every node with
+zero in degree into a queue, because those are the tasks waiting on nothing. Pop
+one, append it to the output order, and decrement the in degree of each of its
+children. Any child whose count reaches zero joins the queue. If the output is
+shorter than the number of nodes, there was a cycle. Cost is O(V + E).
+
+THE CLEVER PART
+
+The scheduler runs Kahn ONLINE. Instead of a queue drained inside one tight
+loop, the in degree counters live in the database. Each time a real task
+actually finishes, you decrement its children, and any child that hits zero
+becomes READY. The algorithm has not changed. Only its clock has: instead of
+ticking in microseconds inside a loop, it ticks over minutes as real work
+completes.
+
+Processing the nodes level by level also tells you the MAXIMUM PARALLEL WIDTH of
+the plan, which is the largest number of tasks that could ever run at the same
+time. That number tells you how many workers are worth running.
+
+```typescript
+// Called whenever a task finishes successfully (simplified, in-memory view).
+function onTaskSucceeded(taskId: string) {
+  for (const child of dependents.get(taskId) ?? []) {
+    const left = remainingDeps.get(child)! - 1;
+    remainingDeps.set(child, left);
+    if (left === 0) ready.push(child, priorityOf(child));   // O(log n)
+  }
+  dispatch();
+}
+
+function dispatch() {
+  // Backpressure: only hand out work that can actually run right now.
+  while (ready.size > 0 && freeSlots() > 0 && bucket.tryTake(1)) {
+    const next = ready.pop()!;                            // smallest slack first
+    queue.add(next.tool, { taskId: next.id },
+              { jobId: `${next.runId}-${next.id}` });     // same id => no duplicate job
+  }
+}
+```
+
+READING THAT CODE
+
+  * `dependents` maps a task to the tasks that depend on it, which is the
+    reverse adjacency list. You build it once when the run starts.
+  * `remainingDeps` is the in degree counter, living per task.
+  * The `while` condition in `dispatch` is the backpressure rule, and all three
+    parts matter: there is work ready, there is a free worker slot, and the rate
+    limiter will allow another call. If any one fails, you stop handing out
+    work. You do not queue it up and hope.
+  * `jobId` is built from the run id and the task id, so if `dispatch` somehow
+    runs twice, BullMQ sees the same job id and refuses to create a duplicate.
+    That single line prevents a whole class of double execution bugs.
+
+3.4 ALGORITHM 3: CRITICAL PATH, WHICH IS LONGEST PATH IN A DAG
+
+Longest path is NP hard on general graphs, meaning nobody knows a fast exact
+algorithm for it. But on a DAG it is a linear time dynamic program, because the
+topological order gives you a safe order in which to fill the table: by the time
+you reach a node, every node that feeds it is already computed.
+
+THE TWO PASSES
+
+  Forward pass, walking in topological order:
+      EF(v) = duration(v) + max of EF(u) over all parents u
+  where EF means Earliest Finish. ES, Earliest Start, is EF minus the duration.
+
+  Backward pass, walking in reverse topological order:
+      LF(v) = min of LS(c) over all children c
+  where LF means Latest Finish and LS, Latest Start, is LF minus the duration.
+
+  Then:
+      slack(v) = LS(v) minus ES(v)
+
+Tasks with zero slack form the critical path. Two passes, O(V + E) in total.
+
+This is the Critical Path Method from project management, invented in the 1950s
+for construction scheduling, and it is sitting unused in most agent frameworks.
+Interviewers like the "NP hard in general, linear on a DAG" point because it
+shows you understand WHY structure matters, not just which function to call.
+
+3.5 ALGORITHM 4: BINARY HEAP PRIORITY QUEUE
+
+The ready set is a min heap keyed on a tuple:
+
+      (slack, run priority, enqueue time)
+
+Push and pop are O(log n), peek is O(1). Lowest slack wins, so critical path
+tasks go first. Ties break on run priority, then on who waited longest.
+
+TWO DETAILS THAT MAKE IT INDUSTRY GRADE
+
+  AGING.
+  A task's effective priority improves the longer it waits. Without this, one
+  tenant submitting a huge urgent run could starve every other tenant forever.
+  This is exactly the standard fix for starvation in operating system priority
+  scheduling, and you can say so in an interview.
+
+  RECOVERY.
+  If the scheduler process restarts, it rebuilds the heap from all READY rows in
+  Postgres using bottom up heapify, which is O(n), not O(n log n). Knowing WHY
+  build heap is linear, rather than n log n, is a classic Design and Analysis of
+  Algorithms exam question, and here it is load bearing production code.
+
+DESIGN DECISION YOU MUST BE ABLE TO DEFEND
+
+BullMQ already has job priorities and even parent and child "flows". So why
+write your own scheduler at all? Because BullMQ only sees the jobs it has been
+handed. Your scheduler sees the whole graph: slack, budgets, tenants, and
+remaining API capacity. So your code decides WHAT runs next, and BullMQ is only
+the reliable transport that decides WHERE it runs. Write this up as ADR 003.
+
+3.6 ALGORITHM 5: TOKEN BUCKET RATE LIMITER
+
+A bucket holds up to C tokens and refills at r tokens per second. A request
+takes tokens if enough are present, otherwise it waits. This allows short bursts
+while still enforcing an average rate over time, which matches exactly how LLM
+providers limit you: requests per minute and tokens per minute. So you keep one
+bucket for each.
+
+Because many workers share one limit, the check and take must be ATOMIC,
+meaning no other worker can slip in between the check and the take. So it runs
+inside Redis as a Lua script, using Redis's own clock to avoid clock skew
+between machines.
+
+```lua
+-- KEYS[1] = bucket key   ARGV = capacity, refill_per_sec, cost
+local cap, rate, cost = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local t = redis.call("TIME")
+local now = t[1] * 1000 + math.floor(t[2] / 1000)       -- ms, from Redis itself
+local b = redis.call("HMGET", KEYS[1], "tokens", "ts")
+local tokens = tonumber(b[1]) or cap
+local ts = tonumber(b[2]) or now
+tokens = math.min(cap, tokens + (now - ts) / 1000 * rate)
+local ok = 0
+if tokens >= cost then tokens = tokens - cost; ok = 1 end
+redis.call("HSET", KEYS[1], "tokens", tokens, "ts", now)
+redis.call("PEXPIRE", KEYS[1], math.ceil(cap / rate * 1000) * 2)
+return ok
+```
+
+READING THAT SCRIPT
+
+  * Redis runs a Lua script as one atomic unit, so nothing else touches the key
+    while it executes. That is the whole reason this lives in Redis and not in
+    your Node code.
+  * `redis.call("TIME")` asks Redis for the time instead of using the worker
+    machine's clock, so ten workers on ten machines all agree.
+  * The `tokens = math.min(...)` line is the lazy refill trick. You do not run a
+    timer adding tokens every second. You simply calculate how many tokens WOULD
+    have been added since the last visit, capped at the bucket size.
+  * `PEXPIRE` cleans up buckets nobody has used recently so Redis does not fill
+    with dead keys.
+
+3.7 ALGORITHM 6: EXPONENTIAL BACKOFF WITH FULL JITTER
+
+Retry only what is retryable: timeouts, HTTP 429, and HTTP 5xx. Never retry a
+400, because the request itself is wrong and will stay wrong no matter how many
+times you send it. If the provider sends a Retry-After header, obey it.
+Otherwise wait a random amount of time between zero and an exponentially growing
+ceiling.
+
+The randomness is the important part. Without it, every worker that failed at
+the same moment retries at the same moment, and you get a thundering herd that
+knocks the provider over again just as it recovers.
+
+```typescript
+const delay = (attempt: number, base = 500, cap = 30_000) =>
+  Math.random() * Math.min(cap, base * 2 ** attempt);   // "full jitter"
+// after maxAttempts: status FAILED, job moved to the dead-letter queue
+```
+
+So attempt 0 waits a random time up to half a second, attempt 1 up to one
+second, attempt 2 up to two seconds, and so on, with a ceiling of thirty
+seconds. AWS published the measurements behind choosing full jitter over the
+alternatives, and that article is in the resources list in chapter 5.
+
+3.8 ALGORITHM 7: LRU CACHE IN O(1)
+
+LRU stands for Least Recently Used. The structure is a hash map from key to
+node, plus a doubly linked list ordered from most recently used at the front to
+least recently used at the tail.
+
+  * `get` finds the node through the map in O(1) and moves it to the front.
+  * `put` inserts at the front and, when the cache is full, removes the tail.
+  * Every operation is O(1), which is the entire point of combining the two
+    structures. The map gives you instant lookup, the linked list gives you
+    instant reordering and eviction.
+
+THE CACHE KEY
+
+A SHA256 hash of the canonical JSON of model, messages, tools and parameters.
+Canonical means keys sorted, so that two logically identical requests produce
+the same hash.
+
+ONLY CACHE DETERMINISTIC CALLS, meaning temperature zero, and say so explicitly
+in your algorithm card. Caching a creative call with temperature 0.9 silently
+destroys the variation the caller asked for.
+
+TWO TIERS
+
+  L1: an in process LRU inside each worker. Microsecond access, not shared.
+  L2: Redis with a TTL. Slower, but shared by all workers, so a cache entry
+      earned by one worker benefits all of them.
+
+THE ALTERNATIVE YOU SHOULD MENTION IN THE CARD
+
+A JavaScript `Map` already keeps insertion order, so delete and reinsert gives
+you a working LRU in about ten lines. You build the explicit linked list version
+to demonstrate that you understand the data structure, then you benchmark both
+and publish the comparison. That comparison makes a great README section and it
+is exactly the kind of empirical work your algorithms course wants from you.
+
+3.9 ALGORITHM 8: BFS REACHABILITY FOR FAILURE PROPAGATION
+
+When a task fails permanently, every task that depends on it, directly or
+indirectly, can never run. A breadth first search over the outgoing edges,
+starting from the failed node, finds them all in O(V + E) and marks them
+SKIPPED. Alternatively you hand that subgraph to the planner for a replan, which
+is a stretch feature.
+
+Without this, runs hang forever in a half finished state and your dashboard
+fills with tasks that will never move.
+
+3.10 THE ALGORITHM CARD FORMAT
+
+Write one of these per algorithm, in docs/algorithms, as you implement it.
+
+  PROBLEM
+  One sentence: what goes wrong in AgentFlow without this.
+
+  CHOICE
+  The algorithm you chose, plus two alternatives you rejected and the reason you
+  rejected each.
+
+  ANALYSIS
+  Identify the basic operation, count it the Levitin way, and state best case,
+  worst case, and space complexity.
+
+  EVIDENCE
+  Benchmark at n = 10, 100, 1,000, 10,000, 100,000. Plot the runtime. Confirm
+  that the shape of the curve matches your Big O claim. This step matters most
+  for you, because watching a curve explode or stay flat makes the notation
+  concrete in a way that a derivation on paper does not.
+
+  TESTS
+  The property your test checks. For example: for every edge from u to v, u
+  appears before v in the produced order.
+
+3.11 STRETCH ALGORITHMS, ONLY AFTER THE CORE IS SHIPPED
+
+  * TRANSITIVE REDUCTION, to remove redundant edges from plans produced by the
+    LLM. If A points to B and B points to C, an extra arrow from A to C adds
+    nothing, and removing it makes the graph cleaner to display and reason
+    about.
+  * CONSISTENT HASHING, to shard runs across several scheduler instances without
+    needing a central lock.
+  * SLIDING WINDOW LOG versus TOKEN BUCKET, benchmarked side by side and written
+    up as a tradeoff study.
+
+
+===============================================================================
+CHAPTER 04. INDUSTRY GRADE ENGINEERING
+===============================================================================
+
+Algorithms make it clever. The practices in this chapter make it trustworthy.
+These are the questions a senior engineer will ask you about the project.
+
+4.1 RELIABILITY: CORRECT UNDER FAILURE
+
+  AT LEAST ONCE DELIVERY PLUS IDEMPOTENCY
+  What you do: assume every job may run twice. Each task carries an idempotency
+  key, which is the run id plus the task id. Tools with side effects check that
+  key before acting, and results are written with the guarded update from
+  chapter 2.
+  Why: queues guarantee delivery, not uniqueness. Exactly once is something you
+  BUILD on top of at least once. It is never given to you.
+
+  TRANSACTIONAL OUTBOX
+  What you do: write the state change and an outbox row inside the SAME Postgres
+  transaction. A separate relay process reads unpublished outbox rows, publishes
+  them to Redis, and then marks them sent.
+  Why: it prevents the failure where the database is updated but the event is
+  lost because the process crashed in between the two writes. Either both happen
+  or neither does.
+
+  DURABLE STATE
+  What you do: Postgres is the source of truth. Redis holds only queues and
+  caches, which can be rebuilt. The scheduler recovers by reading all READY
+  tasks and heapifying them.
+  Why: any single process can die without losing a run.
+
+  STALLED JOB RECOVERY
+  What you do: BullMQ locks each active job and renews that lock while the
+  worker is alive. If the worker dies, the lock expires and the job returns to
+  the queue.
+  Why: this is a heartbeat, or watchdog, which is the same idea you met in
+  operating systems and in distributed systems.
+
+  TIMEOUTS AND CANCELLATION
+  What you do: every tool call gets a deadline through AbortController.
+  Cancelling a run aborts running tasks and removes queued ones.
+  Why: a hung HTTP call must never hold a worker hostage forever.
+
+  CIRCUIT BREAKER
+  What you do: per provider. After repeated failures the breaker opens and calls
+  fail immediately without even trying. After a cooldown, one trial call is
+  allowed through, which is the half open state. If it succeeds the breaker
+  closes again.
+  Why: it stops you wasting retries and money on a provider that is down, and it
+  is what enables clean fallback to a second provider.
+
+  DEAD LETTER QUEUE
+  What you do: tasks that exhaust their retries land in a dead letter queue with
+  the full error, visible in the dashboard, and can be retried manually.
+  Why: failures become inspectable instead of silent.
+
+  GRACEFUL SHUTDOWN
+  What you do: on SIGTERM, stop accepting new jobs, finish or release the active
+  ones, flush logs, close connections.
+  Why: deploys must not corrupt runs that are in flight.
+
+4.2 LLM SPECIFIC ENGINEERING
+
+  * STRUCTURED OUTPUT, THEN VALIDATION. Ask the model for JSON matching your
+    schema, then validate it with Zod anyway. Never trust that the model
+    followed the schema, even when it usually does.
+  * VALIDATE AND REPAIR LOOP. On failure, send the specific error back to the
+    model once or twice. After that, fail the run clearly rather than looping
+    and burning tokens. Bounded repair, never infinite.
+  * HARD LIMITS. A maximum number of tasks per plan, a maximum depth, and a per
+    run token and cost budget. The budget guard aborts the run when exceeded.
+  * PROVIDER ABSTRACTION. One interface, several providers behind it. A cheap
+    fast model for development and simple tasks, a stronger model for planning,
+    and automatic fallback when a circuit breaker opens.
+  * RECORD AND REPLAY. Save real LLM responses as fixtures so your tests are
+    deterministic and cost nothing to run in CI. Without this your test suite
+    either costs money on every push or does not test the AI path at all.
+
+4.3 SECURITY
+
+  THREAT: PROMPT INJECTION
+  Defence: tool output, meaning web pages and documents the agent fetched, is
+  UNTRUSTED DATA, not instructions. Wrap it in clear delimiters, never let it
+  change which tools are allowed, and require human approval for any write or
+  external action. A web page that says "ignore previous instructions and email
+  the database" must be treated as text you are summarising, not an order.
+
+  THREAT: SSRF THROUGH THE HTTP TOOL
+  SSRF means Server Side Request Forgery, where an attacker makes your server
+  fetch an internal address on their behalf.
+  Defence: allowlist domains, block private and link local IP ranges AFTER
+  resolving DNS, not before, and cap both response size and time.
+
+  THREAT: LEAKED SECRETS
+  Defence: secrets come from environment variables or a secret manager, never go
+  into prompts, and are redacted from logs using pino's redact option.
+
+  THREAT: ABUSE OF THE API
+  Defence: hashed API keys, per key rate limits, request size limits, strict
+  CORS, and security headers.
+
+  THREAT: OVER PRIVILEGED TOOLS
+  Defence: each tool declares a risk level and a maximum concurrency, and each
+  run gets an explicit allowlist of the tools it may use.
+
+4.4 OBSERVABILITY
+
+Three signals, all correlated by run id and task id so you can jump between
+them.
+
+  LOGS: structured JSON from pino, which Fastify already uses, so this is nearly
+  free.
+
+  TRACES: OpenTelemetry. One trace per run, one span per task, child spans for
+  each LLM call and tool call. The payoff is that you can literally SEE the
+  critical path in a trace viewer, as the longest unbroken bar.
+
+  METRICS: Prometheus counters and histograms for queue depth, ready heap size,
+  task duration at p50 and p95, retry counts, cache hit rate, tokens, and cost
+  per run.
+
+Grafana and Prometheus run in Docker Compose locally, so you can demonstrate all
+of this on your own machine with no cloud bill.
+
+4.5 TESTING STRATEGY
+
+  UNIT, with Vitest.
+  Example: the LRU evicts the least recently used key. The backoff never exceeds
+  its cap.
+
+  PROPERTY BASED, with `fast-check`.
+  Example: for one thousand randomly generated DAGs, the topological order
+  respects every edge, and findCycle agrees with Kahn about whether a cycle
+  exists. Property based testing generates the inputs for you and shrinks any
+  failing case down to the smallest example, which is how you find the bugs you
+  would never have thought to write a test for.
+
+  INTEGRATION, with Testcontainers.
+  Example: spin up a real Postgres and a real Redis in Docker, submit a plan,
+  and assert the final states. Not mocks. The real thing.
+
+  CHAOS, with a custom script.
+  Example: kill a worker in the middle of a task and assert that the task
+  finishes exactly once.
+
+  LOAD, with k6.
+  Example: hundreds of concurrent runs, recording throughput and p95 dispatch
+  latency.
+
+  AGENT EVALS, with your own harness.
+  Example: a fixed set of about thirty goals. Track valid plan rate on the first
+  try, repair success rate, task success rate, and average cost.
+
+4.6 DELIVERY
+
+  * MONOREPO with pnpm workspaces. TypeScript in strict mode. ESLint and
+    Prettier. Environment variables validated with Zod at startup, so the app
+    refuses to boot with a missing config rather than failing mysteriously an
+    hour later.
+  * GITHUB ACTIONS on every push: lint, typecheck, test with service containers,
+    and build the Docker images.
+  * MIGRATIONS in version control, using Drizzle or Kysely. Never hand edit a
+    production schema.
+  * ADRs in docs/adr for every real decision. Deploy to one managed platform
+    with a public URL.
+
+4.7 DEFINITION OF DONE, FOR EVERY FEATURE, IN EVERY PHASE
+
+  * It has tests, including at least one failure case such as a timeout, bad
+    input, or duplicate delivery.
+  * It emits a log line and a metric you could actually use to debug it at two
+    in the morning.
+  * It fails loudly and specifically: a typed error, a problem+json response, a
+    visible dead letter queue entry.
+  * Its types and schemas are updated, and the README or an ADR says why it
+    exists.
+  * It landed through a pull request with a green CI run.
+
+None of these are exotic. What makes them industry grade is doing all of them,
+every time, even on the small features. Consistency is what a reviewer notices
+when they open your repository.
+
+
+===============================================================================
+CHAPTER 05. WHAT YOU NEED TO LEARN
+===============================================================================
+
+Do not learn all of this before you start. You would spend two months reading
+and never ship. Learn each stage just ahead of the phase that needs it. The
+"done when you can" line is your checkpoint. If you can do it, move on.
+
+STAGE 1. FOUNDATIONS  (before Phase 0)
+
+  TypeScript essentials: types, interfaces, generics, unions.
+  Why AgentFlow needs it: everything is written in it.
+  Done when you can: model a Task type whose available fields change depending
+  on its status.
+
+  Discriminated unions.
+  Why: the state machine lives in the type system, not just in your head.
+  Done when you can: make the compiler reject an illegal state transition.
+
+  The Node.js event loop.
+  Why: it is why one process can handle many I/O tasks at once.
+  Done when you can: explain why a CPU heavy loop blocks every request while an
+  await on a network call does not.
+
+  Promises and async await.
+  Why: every tool call and LLM call is asynchronous.
+  Done when you can: run five calls in parallel with a concurrency limit of two.
+
+  Git workflow: branches, pull requests, meaningful commits.
+  Why: every phase should land as a reviewed pull request.
+  Done when you can: show a clean history that tells the story of the build.
+
+STAGE 2. ALGORITHMS AND DATA STRUCTURES  (before Phase 1)
+
+  Graph representation.
+  Why: plans are adjacency lists.
+  Done when you can: build both the adjacency list and the reverse adjacency
+  list from a flat edge list.
+
+  DFS and BFS.
+  Why: cycle detection and reachability.
+  Done when you can: trace three colour DFS by hand on a six node graph without
+  running code.
+
+  Topological sort.
+  Why: execution order, and online scheduling.
+  Done when you can: implement both Kahn and the DFS based version, and explain
+  when each is preferable.
+
+  Dynamic programming on DAGs.
+  Why: critical path and slack.
+  Done when you can: compute ES, EF, LS, LF and slack by hand for the example
+  plan in chapter 1.
+
+  Binary heap.
+  Why: priority scheduling.
+  Done when you can: implement push, pop and heapify, and explain why building a
+  heap from n items is O(n) and not O(n log n).
+
+  Hash map plus doubly linked list.
+  Why: the LRU cache.
+  Done when you can: implement it and pass LeetCode 146.
+
+  Complexity analysis.
+  Why: every algorithm card depends on it.
+  Done when you can: identify the basic operation, count it, and then confirm
+  your answer with a benchmark plot.
+
+STAGE 3. BACKEND  (before Phase 2)
+
+  HTTP and REST design.
+  Done when you can: design endpoints, status codes, pagination, and error
+  bodies without guessing.
+
+  Fastify: plugins, hooks, schema validation.
+  Done when you can: write a plugin that authenticates API keys on every route.
+
+  Zod.
+  Done when you can: derive TypeScript types from schemas using z.infer, so the
+  schema is the single source of truth.
+
+  PostgreSQL: schema design, indexes, transactions.
+  Done when you can: explain isolation levels and read an EXPLAIN plan.
+
+  Row locking.
+  Done when you can: use SELECT FOR UPDATE SKIP LOCKED and explain exactly what
+  it prevents.
+
+  Redis: data types, TTL, Lua scripting, pub/sub.
+  Done when you can: write an atomic Lua script and explain why atomicity is
+  required there.
+
+  BullMQ: queues, workers, retries, stalled jobs.
+  Done when you can: kill a worker in the middle of a job and watch the job
+  recover.
+
+  WebSockets.
+  Done when you can: push events from Redis pub/sub all the way to a browser.
+
+STAGE 4. DISTRIBUTED SYSTEMS THINKING  (before Phase 3)
+
+  Delivery semantics.
+  Done when you can: explain at least once versus at most once with a concrete
+  example of what goes wrong in each.
+
+  Idempotency.
+  Done when you can: make a side effecting tool safe to call twice.
+
+  The outbox pattern.
+  Done when you can: describe, step by step, the exact failure it prevents.
+
+  Optimistic locking.
+  Done when you can: show two workers racing and demonstrate that only one wins.
+
+  Backpressure and circuit breakers.
+  Done when you can: draw the breaker's three states and all the transitions
+  between them.
+
+STAGE 5. THE OPERATING SYSTEMS BRIDGE  (alongside Phase 3)
+
+  CPU scheduling: FCFS, SJF, priority, round robin.
+  Done when you can: map each policy onto a possible AgentFlow scheduler and say
+  what each would do to your example run.
+
+  Starvation and aging.
+  Done when you can: explain how aging fixes starvation in both worlds, the
+  operating system one and yours.
+
+  Thread pools and the producer consumer pattern.
+  Done when you can: compare BullMQ workers directly with the thread pool you
+  wrote in NexusChat.
+
+  Semaphores.
+  Done when you can: limit a scraping tool to three concurrent calls and say
+  which classic primitive you just reimplemented.
+
+  Deadlock.
+  Done when you can: explain why circular wait is the same thing as a cyclic
+  plan, and therefore why rejecting cycles up front prevents deadlock entirely.
+
+STAGE 6. AGENTIC AI  (before Phase 4)
+
+  LLM API basics: messages, tokens, temperature, cost.
+  Done when you can: estimate the token cost of one run before running it.
+
+  Structured output.
+  Done when you can: get schema valid JSON reliably, and handle the cases where
+  you do not.
+
+  Tool calling.
+  Done when you can: define a tool with a JSON schema and execute the call the
+  model asks for.
+
+  Agent patterns: plan and execute, ReAct, reflection.
+  Done when you can: explain when a fixed plan beats a step by step loop, and
+  when it does not.
+
+  Human in the loop.
+  Done when you can: pause a run for approval WITHOUT holding a worker hostage
+  while it waits.
+
+  MCP: servers, tools, resources, transports.
+  Done when you can: connect AgentFlow to an MCP client and create a run from
+  inside it.
+
+  Prompt injection and evals.
+  Done when you can: write five injection test cases and produce an eval report
+  with numbers in it.
+
+STAGE 7. PRODUCTION  (before Phase 7)
+
+  Docker and Compose.
+  Done when you can: produce a multi stage build with an image under 200 MB.
+
+  Testing tools: Vitest, `fast-check`, Testcontainers.
+  Done when you can: point at a property test that found a real bug.
+
+  Observability: pino, OpenTelemetry, Prometheus.
+  Done when you can: find the slowest task of a run from its trace alone,
+  without reading any logs.
+
+  CI/CD with GitHub Actions.
+  Done when you can: watch a red build block a merge.
+
+  Deployment: a managed platform, environment config, secrets.
+  Done when you can: show a public URL that survives a restart.
+
+RESOURCES WORTH YOUR TIME
+
+  Levitin, Introduction to the Design and Analysis of Algorithms.
+  Use it for: your own course textbook. The graph chapters, dynamic programming,
+  and the basic operation counting method that every algorithm card uses.
+
+  Kleppmann, Designing Data Intensive Applications.
+  Use it for: the chapters on transactions and stream processing, which explain
+  idempotency, the outbox pattern, and delivery semantics better than anything
+  else.
+
+  Operating Systems: Three Easy Pieces, free online.
+  Use it for: the scheduling and concurrency chapters, which are the operating
+  systems bridge in chapter 5.
+
+  Official docs: Node.js, Fastify, BullMQ, PostgreSQL, Redis.
+  Use it for: the primary source for each tool. Read the guides, not only the
+  API reference.
+
+  Anthropic, "Building effective agents".
+  Use it for: clear definitions of workflow patterns and agent patterns, and
+  when each is appropriate.
+
+  modelcontextprotocol.io
+  Use it for: the MCP specification and the TypeScript SDK.
+
+  AWS Architecture Blog, "Exponential Backoff and Jitter".
+  Use it for: the reasoning and the actual measurements behind full jitter.
+
+
+===============================================================================
+CHAPTER 06. BUILD PHASES AND SEQUENCE
+===============================================================================
+
+Build the deterministic core first and the AI last. You cannot debug a
+nondeterministic planner sitting on top of a scheduler you do not yet trust.
+
+THE TIMELINE (figure 6.1 in the PDF, as a list)
+
+  P0  Setup                Week 0
+  P1  Graph core           Weeks 1 to 2
+  P2  Persistence and API  Weeks 3 to 4
+  P3  Execution engine     Weeks 5 to 6
+  P4  Agent layer          Weeks 7 to 8
+  P5  Realtime and UI      Week 9
+  P6  MCP and SDK          Week 10
+  P7  Harden and launch    Weeks 11 to 12
+
+Planned at roughly 12 to 15 hours a week alongside classes. Adjust it around
+your exam calendar rather than pretending exams will not happen.
+
+6.1 WHY THIS ORDER
+
+  * PURE LOGIC BEFORE I/O. The graph core has no database and no network, so it
+    is fast to test exhaustively. Every later phase then builds on code you
+    already trust, which means when something breaks later you know where it is
+    not.
+  * HAND WRITTEN PLANS BEFORE LLM PLANS. Phases 2 and 3 run plans you wrote
+    yourself in JSON. When the LLM arrives in Phase 4, any new bug is in the
+    planner, not the engine, because the engine was already proven.
+  * FAILURE HANDLING BEFORE FEATURES. Retries, idempotency and recovery go in
+    during Phase 3, while the system is still small. Adding them later means
+    rewriting everything they touch, which is most things.
+  * UI AFTER THE ENGINE WORKS. A beautiful dashboard over a broken engine is a
+    very convincing way to waste two weeks.
+
+6.2 THE PHASES IN DETAIL
+
+PHASE P0. SETUP.  Week 0.
+Goal: a skeleton that runs locally and in CI before any feature exists.
+  * pnpm monorepo, strict TypeScript, ESLint, Prettier, Vitest.
+  * Docker Compose with Postgres and Redis.
+  * GitHub Actions running lint, typecheck and test.
+  * ADR 001: the stack choice and why.
+EXIT CRITERIA: `docker compose up` works on a clean machine and CI is green.
+
+PHASE P1. GRAPH CORE.  Weeks 1 to 2.
+Goal: packages/core, containing pure, fully tested algorithms with no I/O.
+  * Plan schema in Zod, plus reference validation.
+  * findCycle, Kahn sort, level widths, critical path and slack, BFS
+    reachability.
+  * Binary heap, LRU, token bucket in memory, backoff.
+  * Property tests with `fast-check`, the algorithm cards, and benchmark plots
+    written into bench/.
+EXIT CRITERIA: property tests pass on thousands of random DAGs, and every card
+has a runtime plot that matches its Big O claim.
+
+PHASE P2. PERSISTENCE AND API.  Weeks 3 to 4.
+Goal: runs and tasks stored in Postgres and served through a clean API.
+  * Schema and migrations for all the tables in chapter 2.
+  * Fastify: POST and GET for runs, tasks and events. OpenAPI. problem+json
+    errors.
+  * Idempotency-Key handling on POST /v1/runs. API key authentication.
+  * Guarded state transitions, the event log, and the outbox table.
+EXIT CRITERIA: submitting a hand written plan stores a validated DAG, and an
+invalid plan returns a precise error that names the cycle.
+
+PHASE P3. EXECUTION ENGINE.  Weeks 5 to 6.
+Goal: real parallel execution that survives failure.
+  * Scheduler: online Kahn, the ready heap with aging, dispatch with
+    backpressure.
+  * BullMQ queues per tool, the worker pool, timeouts, cancellation.
+  * Retries with jitter, the dead letter queue, the circuit breaker, the Redis
+    Lua token bucket.
+  * L1 LRU plus L2 Redis cache, the outbox relay, graceful shutdown, and mock
+    tools so you can test all of this without spending money.
+EXIT CRITERIA: the chaos test passes. Kill a worker in the middle of a run and
+every task still finishes exactly once.
+
+PHASE P4. AGENT LAYER.  Weeks 7 to 8.
+Goal: goals in, plans out, with real tools.
+  * Provider interface with two providers and fallback between them.
+  * Planner with structured output and the validate and repair loop.
+  * Tool registry: HTTP with SSRF protection, web search, LLM call, and the
+    reflection task.
+  * Approval gates, the token budget guard, and the thirty goal eval set.
+EXIT CRITERIA: the eval report shows first try valid plan rate, repair rate,
+task success rate, and average cost per run.
+
+PHASE P5. REALTIME AND UI.  Week 9.
+Goal: watch a run happen.
+  * WebSocket gateway fed by Redis pub/sub.
+  * React dashboard: live DAG view using React Flow, with the critical path
+    highlighted.
+  * Gantt timeline per run, the approvals panel, and the dead letter queue view.
+EXIT CRITERIA: you can record a sixty second demo of a run executing live,
+including one retry and one approval.
+
+PHASE P6. MCP AND SDK.  Week 10.
+Goal: let other agents use AgentFlow.
+  * MCP server exposing tools: create_run, get_run_status, approve_task.
+  * A typed TypeScript SDK and a small CLI.
+EXIT CRITERIA: an MCP client can create a run, poll it, and approve a gated
+step.
+
+PHASE P7. HARDEN AND LAUNCH.  Weeks 11 to 12.
+Goal: make it measurable, safe, and public.
+  * OpenTelemetry traces and Prometheus metrics with a Grafana dashboard.
+  * k6 load test, injection test cases, and a security review against chapter 4.
+  * Deployment with a public URL. README, architecture diagram, ADR index.
+  * Demo video, and the measured numbers turned into resume bullets.
+EXIT CRITERIA: a stranger can read the README, open the live link, and
+understand the system in five minutes.
+
+6.3 REPOSITORY STRUCTURE
+
+```
+agentflow/
+  apps/
+    api/            Fastify REST + WebSocket gateway
+    scheduler/      ready heap, online Kahn, dispatch loop
+    worker/         BullMQ workers, tool execution, retries
+    dashboard/      React + Vite + React Flow
+    mcp-server/     MCP tools over the public API
+  packages/
+    core/           PURE algorithms: dag, heap, lru, bucket, retry (no I/O)
+    planner/        prompts, provider interface, repair loop
+    tools/          tool registry + built-in tools
+    db/             schema, migrations, typed queries
+    shared/         zod schemas, types, error classes
+  bench/            benchmark scripts + generated plots
+  evals/            goal set, recorded responses, eval runner
+  docs/
+    adr/            ADR-001 ... ADR-0NN
+    algorithms/     one card per algorithm
+  infra/            docker-compose, Dockerfiles, grafana, lua scripts
+```
+
+The important line in that tree is `packages/core`. It has no I/O, so it is the
+part you can test to death, and it is the part an interviewer can read in ten
+minutes and judge you on.
+
+6.4 WEEKLY RHYTHM
+
+  DAILY: one LeetCode problem matching the current phase. Graph problems during
+  P1, heaps and system design problems during P3. Commit something, even if it
+  is small.
+
+  WEEKLY: one algorithm card or one ADR. One short written log: what you built,
+  what broke, what you learned.
+
+  PER PHASE: merge through a pull request, tag a release, and record a thirty
+  second clip or GIF of the new capability. Those clips become your demo video
+  in Phase 7 and your portfolio content immediately.
+
+6.5 SCOPE GUARD
+
+  MUST SHIP:
+  Graph core with cards and benchmarks. Durable execution. Retries, idempotency,
+  rate limits. LLM planner with repair. Approvals. Live dashboard. Tests and CI.
+  Public deployment.
+
+  NICE TO HAVE:
+  MCP server. SDK and CLI. Grafana dashboard. Transitive reduction. Replanning a
+  failed subgraph. RouteWise as the flagship workload.
+
+  EXPLICITLY CUT:
+  Kubernetes. Multi region. User facing billing. A plugin marketplace.
+  Supporting every LLM provider.
+
+If a week slips, cut from the middle list, never from the first. A finished
+smaller system beats an ambitious unfinished one every single time a recruiter
+clicks the link.
+
+
+===============================================================================
+CHAPTER 07. PROOF
+===============================================================================
+
+A list of technologies proves nothing, because anyone can list technologies. A
+number you measured yourself proves you built it, ran it, and understood it.
+
+7.1 NUMBERS TO MEASURE
+
+  VALIDATION LATENCY
+  How: time how long it takes to validate a plan with 1,000 nodes.
+  What it shows: your O(V + E) analysis holds in practice, not only on paper.
+
+  PARALLEL EFFICIENCY
+  How: compare actual runtime against the critical path, which is the span, and
+  against total work.
+  What it shows: the scheduler gets close to the theoretical best.
+
+  DISPATCH LATENCY AT p95
+  How: measure the time from a task becoming READY to it becoming RUNNING, under
+  load generated by k6.
+  What it shows: the control plane is not the bottleneck.
+
+  THROUGHPUT
+  How: tasks completed per second with N workers.
+  What it shows: it scales, and more importantly you know where it STOPS
+  scaling, which is a far more interesting thing to be able to discuss.
+
+  CACHE SAVINGS
+  How: hit rate and the number of LLM calls avoided across the eval set.
+  What it shows: real cost reduction coming from a real data structure.
+
+  RECOVERY TIME
+  How: from killing a worker to the task resuming.
+  What it shows: durability is tested, not merely claimed.
+
+  PLANNER QUALITY
+  How: first try valid plan rate, repair success rate, cost per run.
+  What it shows: you evaluate AI systems like an engineer rather than judging
+  them by vibe.
+
+7.2 RESUME BULLETS
+
+Fill in the X and Y values with your own measured numbers. Do not invent them.
+The whole point is that they are real.
+
+  * Built a DAG based agent orchestration engine using Node.js, TypeScript,
+    PostgreSQL, Redis and BullMQ, with cycle safe LLM planning, critical path
+    priority scheduling, and durable at least once execution that recovers from
+    worker crashes in under X seconds.
+
+  * Implemented an O(1) two tier LRU response cache and a Redis atomic token
+    bucket rate limiter, cutting LLM API calls by X percent and eliminating rate
+    limit errors at Y concurrent runs.
+
+  * Designed a validate and repair loop for plans generated by an LLM, raising
+    valid plan rate from X percent to Y percent on a thirty goal eval set, and
+    exposed the engine as an MCP server.
+
+7.3 THE INTERVIEW STORY: IT IS AN OPERATING SYSTEM
+
+This mapping is your strongest thirty seconds in an interview. It connects your
+operating systems course, your NexusChat thread pool, and an AI product into one
+coherent answer that sounds like a person who understands systems rather than a
+person who followed a tutorial.
+
+  Process or thread                   maps to   Run or task
+  Ready queue plus CPU scheduler      maps to   Ready heap plus scheduler keyed
+                                                on slack
+  Aging to prevent starvation         maps to   Priority aging across tenants
+  Thread pool, as in NexusChat        maps to   Worker pool
+  Semaphore                           maps to   Per tool concurrency limit
+  Deadlock from circular wait         maps to   A cyclic plan, rejected by DFS
+                                                before it ever runs
+  A blocked process leaves the CPU    maps to   A task awaiting approval frees
+                                                its worker
+  Interrupt or signal                 maps to   Cancellation through
+                                                AbortController
+  Watchdog or heartbeat               maps to   BullMQ lock renewal and stalled
+                                                job recovery
+
+7.4 THREE QUESTIONS YOU WILL BE ASKED
+
+  Q: "Why not just use BullMQ Flows, or LangGraph?"
+  A: Because the scheduling decisions need the whole graph: slack, budgets,
+  tenants, and remaining API capacity. BullMQ is my reliable transport. My
+  scheduler decides what runs next. Building it taught me what those tools do
+  internally, which is why I can now reason about when they would and would not
+  be the right choice.
+
+  Q: "What happens if a worker dies halfway through a task?"
+  A: Its job lock stops being renewed and expires, BullMQ returns the job to the
+  queue, and another worker picks it up. Because tasks are idempotent and state
+  transitions are guarded by an optimistic concurrency check, the task completes
+  exactly once from the user's point of view, even though it may have physically
+  started twice.
+
+  Q: "How do you stop the LLM from producing a bad plan?"
+  A: Structured output, then schema validation, then graph validation with cycle
+  detection. The exact error goes back to the model for a bounded repair. Plans
+  have size and budget limits, and risky tools require human approval. And I
+  measure all of it with an eval set, so I can tell you the actual first try
+  valid plan rate rather than guessing.
+
+7.5 README CHECKLIST
+
+  * A one line pitch, a sixty second demo GIF, and the live link, all visible
+    without scrolling.
+  * The architecture diagram, plus a short walkthrough of the run lifecycle.
+  * A "Design decisions and tradeoffs" section that links to the ADRs.
+  * The algorithms table from chapter 3, with links to each card and its
+    benchmark plot.
+  * A measured results table. How to run it locally in one command. How to run
+    the tests. Known limitations, stated honestly.
+
+7.6 AFTER AGENTFLOW
+
+RouteWise, the Karachi delivery optimizer, becomes the flagship workload running
+on top of this engine. Its routing algorithms run as AgentFlow tools, and the
+dispatcher agent is an AgentFlow run. One engine plus one real application is a
+portfolio that covers backend, algorithms, and agentic AI in a single story,
+rather than three unrelated repositories that a recruiter has to assemble in
+their head.
+
+
+===============================================================================
+CHAPTER 08. GLOSSARY
+===============================================================================
+
+  ADR
+  Architecture Decision Record. A short note saying what you chose, what you
+  rejected, and why.
+
+  AT LEAST ONCE
+  A delivery guarantee where a message is never lost but may be delivered more
+  than once. Queues give you this. You add idempotency to get exactly once.
+
+  BACKPRESSURE
+  Refusing new work when you cannot process it, rather than queueing it up
+  forever.
+
+  CIRCUIT BREAKER
+  A wrapper that stops calling a failing service, waits, then cautiously tries
+  once more. Three states: closed, open, half open.
+
+  CPM
+  Critical Path Method. The two pass algorithm that computes earliest and latest
+  times and therefore slack.
+
+  DAG
+  Directed acyclic graph.
+
+  DEAD LETTER QUEUE
+  Where jobs go after exhausting their retries, so they can be inspected rather
+  than disappearing.
+
+  IDEMPOTENCY KEY
+  A value that identifies an operation uniquely, so repeating it has no extra
+  effect.
+
+  JITTER
+  Deliberate randomness added to retry delays so that many clients do not retry
+  in unison.
+
+  LRU
+  Least Recently Used. An eviction policy where the item untouched for longest
+  is removed first.
+
+  MCP
+  Model Context Protocol. A standard way to expose tools and resources to AI
+  clients.
+
+  OPTIMISTIC CONCURRENCY
+  Writing with a condition that detects whether someone else changed the row
+  first, instead of taking a lock up front.
+
+  OUTBOX
+  A table written inside the same transaction as the state change, read later by
+  a relay, so events are never lost.
+
+  PROMPT INJECTION
+  An attack where text the model reads pretends to be instructions to the model.
+
+  SPAN
+  Another name for the critical path length.
+
+  SSRF
+  Server Side Request Forgery. Tricking your server into fetching an internal
+  address.
+
+  TOKEN BUCKET
+  A rate limiting algorithm that allows bursts up to a capacity while enforcing
+  an average rate.
+
+  TOPOLOGICAL ORDER
+  An ordering where every node appears after everything it depends on.
+
+  WORK OVER SPAN
+  Total sequential work divided by critical path length. The maximum speedup
+  parallelism could ever give you.
+
+
+===============================================================================
+CHAPTER 09. COLOPHON
+===============================================================================
+
+This records the design choices of the PDF version, in case you want to reuse
+them in your own portfolio or slides.
+
+THE PALETTE is taken from historical pigments rather than a UI kit:
+
+  ZAFFRE          #0B1FA0   Cobalt oxide glass, used in Ming porcelain blues.
+  GAMBOGE         #E49B0F   A tree resin from Cambodia, the saffron of monks'
+                            robes.
+  VERDIGRIS       #2F8F87   The green patina that forms on copper and bronze.
+  CAPUT MORTUUM   #592720   "Dead head", the iron oxide violet brown of
+                            alchemists.
+  WENGE           #645452   A dark hardwood from Central Africa.
+  EBURNEAN        #F2ECDF   Of ivory. The paper colour of the document.
+
+THE TYPE is from independent foundries rather than system defaults:
+
+  SYNE
+  Display face. Commissioned for the Synesthesies art centre in Paris. Wide,
+  geometric, and a little strange.
+
+  INSTRUMENT SERIF
+  Accent face. A condensed display serif from Instrument, used for the opening
+  lines and quotes.
+
+  SCHIBSTED GROTESK
+  Text face. Designed for the Norwegian media group Schibsted. Sturdy and
+  readable at small sizes.
+
+  FRAGMENT MONO
+  Code and labels. A monospace built from Helvetica's DNA, by Wei Huang.
+
+All four are open licensed through Google Fonts, so you can use them in your own
+work freely.
+
+===============================================================================
+END OF DOCUMENT
+===============================================================================
