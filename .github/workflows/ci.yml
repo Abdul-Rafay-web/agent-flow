@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Format, Typecheck, Lint & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm (version read from package.json packageManager)
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22 LTS with pnpm store cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies strictly from lockfile
+        run: pnpm install --frozen-lockfile
+
+      - name: Check formatting (Prettier)
+        run: pnpm format:check
+
+      - name: Build & typecheck project graph (tsc -b)
+        run: pnpm build
+
+      - name: Run type-aware static analysis (ESLint)
+        run: pnpm lint
+
+      - name: Run unit test suite (Vitest)
+        run: pnpm test
