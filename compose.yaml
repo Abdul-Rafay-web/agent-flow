@@ -1,0 +1,5 @@
+name: agentflow
+
+include:
+  - path: infra/docker-compose.yml
+    project_directory: .
